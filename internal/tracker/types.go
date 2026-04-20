@@ -13,12 +13,17 @@ const (
 	DefaultInstallDir = "/home/chris/.local/share/Steam/steamapps/common/Mechabellum"
 	DefaultDBPath     = "./tracker.db"
 	DefaultExportDir  = "./exports"
+	DefaultLogPath    = "./tracker.log"
 )
 
 type Config struct {
-	InstallDir string
-	DBPath     string
-	ExportDir  string
+	InstallDir     string
+	DBPath         string
+	ExportDir      string
+	LogPath        string
+	OverlayMode    string
+	BrowserCommand string
+	OverlayPort    int
 }
 
 func (c Config) WithDefaults() Config {

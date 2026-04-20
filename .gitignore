@@ -1,3 +1,4 @@
 tracker.db
 tracker.db-*
 exports/
+tracker.log

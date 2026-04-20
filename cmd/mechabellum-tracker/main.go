@@ -46,6 +46,10 @@ func runWatch(ctx context.Context, args []string) error {
 	flags.StringVar(&config.InstallDir, "install-dir", tracker.DefaultInstallDir, "Mechabellum install directory")
 	flags.StringVar(&config.DBPath, "db", tracker.DefaultDBPath, "SQLite database path")
 	flags.StringVar(&config.ExportDir, "export-dir", tracker.DefaultExportDir, "CSV export directory")
+	flags.StringVar(&config.LogPath, "log-file", tracker.DefaultLogPath, "watch log file path")
+	flags.StringVar(&config.OverlayMode, "overlay", "", "optional live overlay mode")
+	flags.StringVar(&config.BrowserCommand, "browser-command", "", "browser command for hypr-browser overlay mode")
+	flags.IntVar(&config.OverlayPort, "overlay-port", 17373, "preferred local HTTP port for the overlay")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -153,7 +157,7 @@ func usageError(message string) error {
 	}
 	lines = append(lines,
 		"usage:",
-		"  mechabellum-tracker watch [--install-dir] [--db] [--export-dir]",
+		"  mechabellum-tracker watch [--install-dir] [--db] [--export-dir] [--log-file] [--overlay hypr-browser] [--browser-command] [--overlay-port]",
 		"  mechabellum-tracker export [--db] [--export-dir]",
 		"  mechabellum-tracker report summary [--db] [--mode]",
 		"  mechabellum-tracker report opponent --name-or-id <value> [--db] [--mode]",

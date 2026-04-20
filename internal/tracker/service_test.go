@@ -316,6 +316,33 @@ func TestDedupedHistoryAndIncrementalLogIngest(t *testing.T) {
 	}
 }
 
+func TestIsLogFileRecognizesProtonPlayerLogs(t *testing.T) {
+	t.Parallel()
+
+	if !isLogFile("/tmp/Player.log") {
+		t.Fatal("expected Player.log to be recognized as a log file")
+	}
+	if !isLogFile("/tmp/Player-prev.log") {
+		t.Fatal("expected Player-prev.log to be recognized as a log file")
+	}
+	if !isLogFile("/tmp/[Auto]123.txt") {
+		t.Fatal("expected [Auto] log to be recognized as a log file")
+	}
+	if isLogFile("/tmp/random.txt") {
+		t.Fatal("did not expect unrelated txt file to be recognized as a log file")
+	}
+}
+
+func TestProtonPlayerLogDir(t *testing.T) {
+	t.Parallel()
+
+	installDir := "/home/chris/.local/share/Steam/steamapps/common/Mechabellum"
+	want := "/home/chris/.local/share/Steam/steamapps/compatdata/669330/pfx/drive_c/users/steamuser/AppData/LocalLow/GameRiver/Mechabellum"
+	if got := protonPlayerLogDir(installDir); got != want {
+		t.Fatalf("unexpected proton log dir %q", got)
+	}
+}
+
 type fixturePaths struct {
 	root       string
 	installDir string

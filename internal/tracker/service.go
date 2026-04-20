@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 var (
@@ -19,13 +20,21 @@ var (
 	replaySavePattern    = regexp.MustCompile(`save binary success : (.+)$`)
 )
 
+const mechabellumSteamAppID = "669330"
+
 type Service struct {
 	config          Config
 	store           *Store
+	logger          *FileLogger
 	logDir          string
+	protonLogDir    string
 	replayDir       string
 	replayIndex     map[string]ReplayMetadata
 	battleSnapshots map[string]BattleSnapshot
+	overlay         overlayManager
+	liveOverlayOn   bool
+	liveSnapActive  bool
+	latestSnapshot  BattleSnapshot
 	pending         pendingMatch
 }
 
@@ -38,23 +47,50 @@ type pendingMatch struct {
 func NewService(ctx context.Context, config Config) (*Service, error) {
 	config = config.WithDefaults()
 
-	store, err := OpenStore(ctx, config.DBPath)
+	logger, err := OpenLogger(config.LogPath)
 	if err != nil {
 		return nil, err
 	}
+	store, err := OpenStore(ctx, config.DBPath)
+	if err != nil {
+		_ = logger.Close()
+		return nil, err
+	}
+	overlay, err := newOverlayManager(config, logger)
+	if err != nil {
+		_ = store.Close()
+		_ = logger.Close()
+		return nil, err
+	}
 
-	return &Service{
+	service := &Service{
 		config:          config,
 		store:           store,
+		logger:          logger,
 		logDir:          filepath.Join(config.InstallDir, "ProjectDatas", "Log"),
+		protonLogDir:    protonPlayerLogDir(config.InstallDir),
 		replayDir:       filepath.Join(config.InstallDir, "ProjectDatas", "Replay"),
 		replayIndex:     make(map[string]ReplayMetadata),
 		battleSnapshots: make(map[string]BattleSnapshot),
-	}, nil
+		overlay:         overlay,
+	}
+	service.logf("service initialized install_dir=%q db=%q overlay=%q log_file=%q proton_log_dir=%q", config.InstallDir, config.DBPath, config.OverlayMode, config.LogPath, service.protonLogDir)
+	return service, nil
 }
 
 func (s *Service) Close() error {
-	return s.store.Close()
+	if s.overlay != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.overlay.Shutdown(ctx)
+	}
+	s.logf("service closing")
+	storeErr := s.store.Close()
+	logErr := s.logger.Close()
+	if storeErr != nil {
+		return storeErr
+	}
+	return logErr
 }
 
 func (s *Service) Store() *Store {
@@ -62,10 +98,16 @@ func (s *Service) Store() *Store {
 }
 
 func (s *Service) Backfill(ctx context.Context) error {
-	logs, err := listFiles(s.logDir, false, isLogFile)
-	if err != nil {
-		return err
+	s.logf("backfill started")
+	logs := make([]string, 0)
+	for _, root := range s.logRoots() {
+		rootLogs, err := listFiles(root, false, isLogFile)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, rootLogs...)
 	}
+	logs = uniqueStrings(logs)
 	for _, path := range logs {
 		if err := s.ProcessLogFile(ctx, path); err != nil {
 			return err
@@ -82,6 +124,7 @@ func (s *Service) Backfill(ctx context.Context) error {
 		}
 	}
 
+	s.logf("backfill completed logs=%d replays=%d", len(logs), len(replays))
 	return nil
 }
 
@@ -121,6 +164,7 @@ func (s *Service) ProcessLogFile(ctx context.Context, path string) error {
 	newOffset := offset
 	if lastNewline >= 0 {
 		chunk := string(blob[:lastNewline+1])
+		s.logf("processing log file path=%q offset=%d bytes=%d", path, offset, len(chunk))
 		for _, line := range strings.Split(chunk, "\n") {
 			if err := s.processLogLine(ctx, path, strings.TrimSpace(line)); err != nil {
 				return err
@@ -146,6 +190,7 @@ func (s *Service) ProcessReplayFile(ctx context.Context, path string) error {
 		return err
 	}
 	if meta.BattleID != "" {
+		s.logf("indexed replay battle_id=%q path=%q participants=%d", meta.BattleID, meta.Path, len(meta.Participants))
 		s.replayIndex[meta.BattleID] = meta
 		if err := s.store.AttachReplayByBattleID(ctx, meta.BattleID, meta.Path); err != nil {
 			return err
@@ -158,6 +203,9 @@ func (s *Service) ProcessReplayFile(ctx context.Context, path string) error {
 func (s *Service) processLogLine(ctx context.Context, path, line string) error {
 	if line == "" {
 		return nil
+	}
+	if err := s.handleLiveLogLine(line); err != nil {
+		return err
 	}
 
 	if platformID, displayName, ok := parsePlatformSteamLine(line); ok {
@@ -257,6 +305,13 @@ func (s *Service) processLogLine(ctx context.Context, path, line string) error {
 	}
 
 	return nil
+}
+
+func (s *Service) logf(format string, args ...any) {
+	if s == nil || s.logger == nil {
+		return
+	}
+	s.logger.Printf(format, args...)
 }
 
 func (s *Service) handleRecordList(ctx context.Context, path string, records []MatchRecord, rawLine string) error {
@@ -384,6 +439,8 @@ func (s *Service) handleSnapshot(ctx context.Context, snapshot BattleSnapshot) e
 		return nil
 	}
 	s.battleSnapshots[snapshot.Info.BattleID] = snapshot
+	s.latestSnapshot = snapshot
+	s.liveSnapActive = true
 
 	local, err := s.store.LocalAccount(ctx)
 	if err != nil {
@@ -392,10 +449,13 @@ func (s *Service) handleSnapshot(ctx context.Context, snapshot BattleSnapshot) e
 	for _, player := range snapshot.Players {
 		name := strings.TrimSpace(player.BaseInfo.RiskInfo.Name)
 		if local.DisplayName != "" && strings.EqualFold(name, local.DisplayName) {
-			return s.store.UpdateLocalGameIdentity(ctx, player.BaseInfo.UserID, name)
+			if err := s.store.UpdateLocalGameIdentity(ctx, player.BaseInfo.UserID, name); err != nil {
+				return err
+			}
+			break
 		}
 	}
-	return nil
+	return s.updateLiveOverlay(ctx, snapshot)
 }
 
 func (s *Service) handleScoreUpdate(ctx context.Context, path string, update ScoreUpdate) error {
@@ -501,6 +561,47 @@ func normalizeReplayPath(raw string) string {
 	return filepath.Clean(path)
 }
 
+func protonPlayerLogDir(installDir string) string {
+	if installDir == "" {
+		return ""
+	}
+	steamappsDir := filepath.Dir(filepath.Dir(installDir))
+	return filepath.Join(
+		steamappsDir,
+		"compatdata",
+		mechabellumSteamAppID,
+		"pfx",
+		"drive_c",
+		"users",
+		"steamuser",
+		"AppData",
+		"LocalLow",
+		"GameRiver",
+		"Mechabellum",
+	)
+}
+
+func (s *Service) logRoots() []string {
+	return uniqueStrings([]string{s.logDir, s.protonLogDir})
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
 func listFiles(root string, recursive bool, keep func(string) bool) ([]string, error) {
 	var files []string
 	walk := func(path string, entry os.DirEntry, err error) error {
@@ -530,7 +631,11 @@ func listFiles(root string, recursive bool, keep func(string) bool) ([]string, e
 
 func isLogFile(path string) bool {
 	base := filepath.Base(path)
-	return strings.HasSuffix(strings.ToLower(base), ".txt") && strings.HasPrefix(base, "[Auto]")
+	lower := strings.ToLower(base)
+	if lower == "player.log" || lower == "player-prev.log" {
+		return true
+	}
+	return strings.HasSuffix(lower, ".txt") && strings.HasPrefix(base, "[Auto]")
 }
 
 func isReplayFile(path string) bool {

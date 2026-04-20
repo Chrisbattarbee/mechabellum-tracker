@@ -518,6 +518,88 @@ func nullableInt[T ~int | ~int64](value *T) any {
 	return int64(*value)
 }
 
+func (s *Store) OverlayOpponentCard(ctx context.Context, mode string, opponent LiveOpponent, recentLimit int) (OverlayOpponentCard, error) {
+	card := OverlayOpponentCard{
+		UserID: opponent.UserID,
+		Name:   strings.TrimSpace(opponent.Name),
+	}
+
+	summaryQuery := `
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN m.result = 'win' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN m.result = 'loss' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(COALESCE(m.elo_delta, 0)), 0),
+			COALESCE(MAX(m.played_at), 0),
+			COALESCE(MAX(NULLIF(p.display_name, '')), '')
+		FROM matches m
+		JOIN participants p ON p.match_id = m.id
+		WHERE p.role = 'opponent' AND m.mode = ?
+	`
+	recentQuery := `
+		SELECT
+			m.played_at,
+			m.result,
+			COALESCE(m.elo_delta, 0),
+			COALESCE(m.mmr_after, 0),
+			m.map_id
+		FROM matches m
+		JOIN participants p ON p.match_id = m.id
+		WHERE p.role = 'opponent' AND m.mode = ?
+	`
+
+	var (
+		args       []any
+		displaySQL string
+	)
+	args = append(args, mode)
+	if strings.TrimSpace(opponent.UserID) != "" {
+		displaySQL = ` AND p.user_id = ?`
+		args = append(args, strings.TrimSpace(opponent.UserID))
+	} else {
+		displaySQL = ` AND p.user_id = '' AND LOWER(p.display_name) = LOWER(?)`
+		args = append(args, strings.TrimSpace(opponent.Name))
+	}
+
+	var bestName string
+	if err := s.db.QueryRowContext(ctx, summaryQuery+displaySQL, args...).Scan(
+		&card.Matches,
+		&card.Wins,
+		&card.Losses,
+		&card.TotalEloDelta,
+		&card.LastSeenAt,
+		&bestName,
+	); err != nil {
+		return OverlayOpponentCard{}, err
+	}
+	if bestName != "" {
+		card.Name = bestName
+	}
+
+	if recentLimit <= 0 {
+		return card, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx, recentQuery+displaySQL+` ORDER BY m.played_at DESC, m.id DESC LIMIT ?`, append(args, recentLimit)...)
+	if err != nil {
+		return OverlayOpponentCard{}, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var match OverlayRecentMatch
+		if err := rows.Scan(&match.PlayedAt, &match.Result, &match.EloDelta, &match.MMRAfter, &match.MapID); err != nil {
+			return OverlayOpponentCard{}, err
+		}
+		card.Recent = append(card.Recent, match)
+	}
+	if err := rows.Err(); err != nil {
+		return OverlayOpponentCard{}, err
+	}
+
+	return card, nil
+}
+
 func (s *Store) String() string {
 	return fmt.Sprintf("Store(%p)", s)
 }
