@@ -113,7 +113,9 @@ func (o *BrowserOverlay) Start(ctx context.Context) error {
 
 	server := &http.Server{Handler: mux}
 	go func() {
-		_ = server.Serve(listener)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			o.logf("overlay server stopped err=%v", err)
+		}
 	}()
 
 	o.listener = listener
@@ -221,6 +223,7 @@ func (o *BrowserOverlay) handleOverlayPage(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	o.logf("overlay page request remote=%q user_agent=%q", r.RemoteAddr, r.UserAgent())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(overlayHTML))
 }
@@ -231,6 +234,7 @@ func (o *BrowserOverlay) handleOverlayCurrent(w http.ResponseWriter, r *http.Req
 		return
 	}
 	state := o.currentState()
+	o.logf("overlay api request remote=%q visible=%t battle_id=%q opponents=%d", r.RemoteAddr, state.Visible, state.BattleID, len(state.Opponents))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(state)
 }
@@ -254,8 +258,10 @@ func (o *BrowserOverlay) ensurePanelWindow() error {
 	}
 	if address == "" {
 		if client := findOverlayWindow(clients, browserClass); client != nil {
-			address = client.Address
-			o.logf("found existing overlay window address=%q class=%q", client.Address, client.Class)
+			o.logf("closing unmanaged overlay window address=%q class=%q before relaunch", client.Address, client.Class)
+			if err := closeOverlayWindow(client.Address); err != nil {
+				return err
+			}
 		}
 	}
 	if address == "" {
